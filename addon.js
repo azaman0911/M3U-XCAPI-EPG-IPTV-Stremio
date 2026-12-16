@@ -678,6 +678,17 @@ async function createAddon(config) {
         
         // Pass the fully populated manifest to builder
         // IMPORTANT: We must ensure 'manifest' object has 'catalogs[].genres' populated BEFORE creating builder
+        if (Array.isArray(manifest.catalogs)) {
+  manifest.catalogs.forEach(cat => {
+    if (Array.isArray(cat.extra)) {
+      cat.extra.forEach(ex => {
+        if (ex.name === 'genre' && Array.isArray(ex.options) && ex.options.length > 40) {
+          ex.options = ex.options.slice(0, 40);
+        }
+      });
+    }
+  });
+}
         const builder = new addonBuilder(manifest); 
 
         builder.defineCatalogHandler(async (args) => {
