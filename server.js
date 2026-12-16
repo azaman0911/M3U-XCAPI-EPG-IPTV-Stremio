@@ -375,7 +375,7 @@ app.use("/:token", (req, res) => {
   const iface = req.addonInterface;
   if (!iface) return res.status(500).json({ error: "Interface not ready" });
 
-  const router = getRouter(iface);
+    const router = getRouter(iface);
   router(req, res, (err) => {
     if (err) {
       console.error("[SERVER] Router error:", err);
@@ -394,9 +394,13 @@ app.use((error, req, res, next) => {
     res.status(500).json({ error: "Internal server error" });
 });
 
-const port = process.env.PORT || 7000;
-app.listen(port, () => {
-  console.log(
-    `🚀 Server running on port ${port} (debug=${DEBUG}, prefetch=${PREFETCH_ENABLED})`,
-  );
-});
+if (process.env.VERCEL !== "1") {
+  const port = process.env.PORT || 7000;
+  app.listen(port, () => {
+    console.log(
+      `🚀 Server running on port ${port} (debug=${DEBUG}, prefetch=${PREFETCH_ENABLED})`,
+    );
+  });
+}
+
+module.exports = app;
