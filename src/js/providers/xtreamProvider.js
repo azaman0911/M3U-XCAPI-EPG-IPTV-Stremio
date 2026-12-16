@@ -1,8 +1,5 @@
 // xtreamProvider.js
-// Extended to support series (shows) via Xtream API:
-// - fetchData now retrieves series list when includeSeries !== false
-// - fetchSeriesInfo lazily queries per-series episodes (get_series_info)
-// episodes are transformed into Stremio 'videos' (season/episode).
+// Modified to fetch Live TV + EPG only (skipping VOD/Series for fast Vercel loading)
 const fetch = require("node-fetch");
 
 async function fetchData(addonInstance) {
@@ -21,11 +18,11 @@ async function fetchData(addonInstance) {
 
   addonInstance.channels = [];
   addonInstance.movies = [];
-  if (config.includeSeries !== false) addonInstance.series = [];
+  addonInstance.series = [];
   addonInstance.epgData = {};
 
   if (xtreamUseM3U) {
-    // M3U plus mode (series heuristic limited)
+    // M3U plus mode (Live TV only)
     const url =
       `${xtreamUrl}/get.php?username=${encodeURIComponent(xtreamUsername)}` +
       `&password=${encodeURIComponent(xtreamPassword)}` +
@@ -40,55 +37,22 @@ async function fetchData(addonInstance) {
     const items = addonInstance.parseM3U(text);
 
     addonInstance.channels = items.filter((i) => i.type === "tv");
-    addonInstance.movies = items.filter((i) => i.type === "movie");
-
-    if (config.includeSeries !== false) {
-      const seriesCandidates = items.filter((i) => i.type === "series");
-      // Reduce duplication by grouping by cleaned series name
-      const seen = new Map();
-      for (const sc of seriesCandidates) {
-        const baseName = sc.name.replace(/\bS\d{1,2}E\d{1,2}\b.*$/i, "").trim();
-        if (!seen.has(baseName)) {
-          seen.set(baseName, {
-            id: `iptv_series_${cryptoHash(baseName)}`,
-            series_id: cryptoHash(baseName),
-            name: baseName,
-            type: "series",
-            poster: sc.logo || sc.attributes?.["tvg-logo"],
-            plot: sc.attributes?.["plot"] || "",
-            category: sc.category,
-            attributes: {
-              "tvg-logo": sc.logo || sc.attributes?.["tvg-logo"],
-              "group-title": sc.category || sc.attributes?.["group-title"],
-              plot: sc.attributes?.["plot"] || "",
-            },
-          });
-        }
-      }
-      addonInstance.series = Array.from(seen.values());
-    }
+    addonInstance.movies = [];
+    addonInstance.series = [];
   } else {
-    // JSON API mode
+    // JSON API mode (Live TV only - VOD/Series skipped for fast Vercel loading)
     const base = `${xtreamUrl}/player_api.php?username=${encodeURIComponent(xtreamUsername)}&password=${encodeURIComponent(xtreamPassword)}`;
-    // Fetch streams + category lists in parallel to map category_id -> category_name
-    const [liveResp, vodResp, liveCatsResp, vodCatsResp] = await Promise.all([
+    const [liveResp, liveCatsResp] = await Promise.all([
       fetch(`${base}&action=get_live_streams`, { timeout: 30000 }),
-      fetch(`${base}&action=get_vod_streams`, { timeout: 30000 }),
       fetch(`${base}&action=get_live_categories`, { timeout: 20000 }).catch(
-        () => null,
-      ),
-      fetch(`${base}&action=get_vod_categories`, { timeout: 20000 }).catch(
         () => null,
       ),
     ]);
 
     if (!liveResp.ok) throw new Error("Xtream live streams fetch failed");
-    if (!vodResp.ok) throw new Error("Xtream VOD streams fetch failed");
     const live = await liveResp.json();
-    const vod = await vodResp.json();
 
     let liveCatMap = {};
-    let vodCatMap = {};
     try {
       if (liveCatsResp && liveCatsResp.ok) {
         const arr = await liveCatsResp.json();
@@ -96,19 +60,6 @@ async function fetchData(addonInstance) {
           for (const c of arr) {
             if (c && c.category_id && c.category_name)
               liveCatMap[c.category_id] = c.category_name;
-          }
-        }
-      }
-    } catch {
-      /* ignore */
-    }
-    try {
-      if (vodCatsResp && vodCatsResp.ok) {
-        const arr = await vodCatsResp.json();
-        if (Array.isArray(arr)) {
-          for (const c of arr) {
-            if (c && c.category_id && c.category_name)
-              vodCatMap[c.category_id] = c.category_name;
           }
         }
       }
@@ -135,74 +86,8 @@ async function fetchData(addonInstance) {
       };
     });
 
-    addonInstance.movies = (Array.isArray(vod) ? vod : []).map((s) => {
-      const cat = vodCatMap[s.category_id] || s.category_name || "Movies";
-      return {
-        id: `iptv_vod_${s.stream_id}`,
-        name: s.name,
-        type: "movie",
-        url: `${xtreamUrl}/movie/${xtreamUsername}/${xtreamPassword}/${s.stream_id}.${s.container_extension}`,
-        poster: s.stream_icon,
-        plot: s.plot,
-        year: s.releasedate ? new Date(s.releasedate).getFullYear() : null,
-        category: cat,
-        attributes: {
-          "tvg-logo": s.stream_icon,
-          "group-title": cat,
-          plot: s.plot,
-        },
-      };
-    });
-
-    if (config.includeSeries !== false) {
-      try {
-        const [seriesResp, seriesCatsResp] = await Promise.all([
-          fetch(`${base}&action=get_series`, { timeout: 35000 }),
-          fetch(`${base}&action=get_series_categories`, {
-            timeout: 20000,
-          }).catch(() => null),
-        ]);
-        let seriesCatMap = {};
-        try {
-          if (seriesCatsResp && seriesCatsResp.ok) {
-            const arr = await seriesCatsResp.json();
-            if (Array.isArray(arr)) {
-              for (const c of arr) {
-                if (c && c.category_id && c.category_name)
-                  seriesCatMap[c.category_id] = c.category_name;
-              }
-            }
-          }
-        } catch {
-          /* ignore */
-        }
-        if (seriesResp.ok) {
-          const seriesList = await seriesResp.json();
-          if (Array.isArray(seriesList)) {
-            addonInstance.series = seriesList.map((s) => {
-              const cat =
-                seriesCatMap[s.category_id] || s.category_name || "Series";
-              return {
-                id: `iptv_series_${s.series_id}`,
-                series_id: s.series_id,
-                name: s.name,
-                type: "series",
-                poster: s.cover,
-                plot: s.plot,
-                category: cat,
-                attributes: {
-                  "tvg-logo": s.cover,
-                  "group-title": cat,
-                  plot: s.plot,
-                },
-              };
-            });
-          }
-        }
-      } catch (e) {
-        // Series optional
-      }
-    }
+    addonInstance.movies = [];
+    addonInstance.series = [];
   }
 
   // EPG handling:
@@ -228,78 +113,7 @@ async function fetchData(addonInstance) {
 }
 
 async function fetchSeriesInfo(addonInstance, seriesId) {
-  // For xtream JSON API only
-  const { config } = addonInstance;
-  if (!seriesId) return { videos: [] };
-  if (
-    !config ||
-    !config.xtreamUrl ||
-    !config.xtreamUsername ||
-    !config.xtreamPassword
-  )
-    return { videos: [] };
-
-  const base = `${config.xtreamUrl}/player_api.php?username=${encodeURIComponent(config.xtreamUsername)}&password=${encodeURIComponent(config.xtreamPassword)}`;
-  try {
-    const infoResp = await fetch(
-      `${base}&action=get_series_info&series_id=${encodeURIComponent(seriesId)}`,
-      { timeout: 25000 },
-    );
-    if (!infoResp.ok) return { videos: [] };
-    const infoJson = await infoResp.json();
-    const videos = [];
-    // Xtream returns episodes keyed by season: { "1": [ { id, title, container_extension, episode_num, season, ...}, ... ], "2": [...] }
-    const episodesObj = infoJson.episodes || {};
-    Object.keys(episodesObj).forEach((seasonKey) => {
-      const seasonEpisodes = episodesObj[seasonKey];
-      if (Array.isArray(seasonEpisodes)) {
-        for (const ep of seasonEpisodes) {
-          const epId = ep.id;
-          const container = ep.container_extension || "mp4";
-          const url = `${config.xtreamUrl}/series/${encodeURIComponent(config.xtreamUsername)}/${encodeURIComponent(config.xtreamPassword)}/${epId}.${container}`;
-          // Convert released date to ISO 8601 format
-          let releasedRaw = ep.releasedate || ep.added || null;
-          let releasedISO = null;
-          if (releasedRaw) {
-            releasedRaw = String(releasedRaw).trim();
-            // Unix timestamp (all digits)
-            if (/^\d{9,13}$/.test(releasedRaw)) {
-              const ts =
-                releasedRaw.length <= 10
-                  ? parseInt(releasedRaw, 10) * 1000
-                  : parseInt(releasedRaw, 10);
-              const d = new Date(ts);
-              if (!isNaN(d.getTime())) releasedISO = d.toISOString();
-            } else {
-              // Try parsing as date string
-              const d = new Date(releasedRaw);
-              if (!isNaN(d.getTime())) releasedISO = d.toISOString();
-            }
-          }
-
-          videos.push({
-            id: `iptv_series_ep_${epId}`,
-            title: ep.title || `Episode ${ep.episode_num}`,
-            season: parseInt(ep.season || seasonKey, 10),
-            episode: parseInt(ep.episode_num || ep.episode || 0, 10),
-            released: releasedISO,
-            thumbnail:
-              ep.info?.movie_image ||
-              ep.info?.episode_image ||
-              ep.info?.cover_big ||
-              null,
-            url,
-            stream_id: epId,
-          });
-        }
-      }
-    });
-    // Sort by season then episode
-    videos.sort((a, b) => a.season - b.season || a.episode - b.episode);
-    return { videos, fetchedAt: Date.now() };
-  } catch {
-    return { videos: [] };
-  }
+  return { videos: [] };
 }
 
 function cryptoHash(text) {
