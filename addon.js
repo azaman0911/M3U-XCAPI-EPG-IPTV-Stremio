@@ -166,9 +166,9 @@ class M3UEPGAddon {
         const seriesCatalog = this.manifestRef.catalogs.find(c => c.id === 'iptv_series');
 
         // Helper: set catalog.genres (options are added post-build to avoid SDK linter size limits)
-        function setGenresOnCatalog(catalog, groups) {
+               function setGenresOnCatalog(catalog, groups) {
             if (!catalog) return;
-            catalog.genres = groups;
+            catalog.genres = Array.isArray(groups) && groups.length > 40 ? groups.slice(0, 40) : groups;
         }
 
         if (tvCatalog) {
