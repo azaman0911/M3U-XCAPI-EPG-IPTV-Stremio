@@ -1,5 +1,5 @@
 // xtreamProvider.js
-// Modified to fetch Live TV + EPG only (skipping VOD/Series for fast Vercel loading)
+// Modified to fetch Live TV + EPG only for your shortlisted categories
 const fetch = require("node-fetch");
 
 async function fetchData(addonInstance) {
@@ -21,6 +21,55 @@ async function fetchData(addonInstance) {
   addonInstance.series = [];
   addonInstance.epgData = {};
 
+  const allowedCategories = [
+      "BENGALI | TV",
+      "BENGALI | MOVIES 24/7",
+      "SPORTS | CRICKET",
+      "SPORTS | FOOTBALL",
+      "SPORTS | ESPN+",
+      "SPORTS | MLS",
+      "SPORTS | RUGBY",
+      "SPORTS | INDIA",
+      "SPORTS | UK SPORTS",
+      "SPORTS | UK MIX",
+      "SPORTS | SKY UK 4K",
+      "SPORTS | FOX AUSTRALIA",
+      "SPORTS | DSTV SUPER FHD",
+      "SPORTS | F1 MOTOGP",
+      "SPORTS | GOLF",
+      "SPORTS | TENNIS",
+      "SPORTS | BEIN",
+      "SPORTS | ARABIC",
+      "SPORTS | SPORTS",
+      "SPORTS | SPARK",
+      "SPORTS | HUB SPORTS",
+      "SPORTS | UEFA TV",
+      "SPORTS | MAX",
+      "SPORTS | PEACOCK",
+      "SPORTS | PARAMOUNT",
+      "SPORTS | FANATIZ",
+      "SPORTS | MX (VIX)",
+      "SPORTS | STAN SPORTS",
+      "SPORTS | TSN +",
+      "SPORTS | SN+",
+      "SPORTS | CBC",
+      "SPORTS | MLB",
+      "SPORTS | UFC",
+      "SPORTS | MILB",
+      "SPORTS | WNBA",
+      "SPORTS | TC +",
+      "SPORTS | TTV",
+      "SPORTS | NBA",
+      "SPORTS | TRILLER TV",
+      "SPORTS | UK (MAX)",
+      "SPORTS | FLSP",
+      "SPORTS | TDMAX+",
+      "SPORTS | K+",
+      "SPORTS | VICTORY+",
+      "SPORTS | PDC",
+      "FOR Adults"
+  ].map((c) => c.toLowerCase().trim());
+
   if (xtreamUseM3U) {
     // M3U plus mode (Live TV only)
     const url =
@@ -36,11 +85,15 @@ async function fetchData(addonInstance) {
     const text = await resp.text();
     const items = addonInstance.parseM3U(text);
 
-    addonInstance.channels = items.filter((i) => i.type === "tv");
+    addonInstance.channels = items.filter(
+      (i) =>
+        i.type === "tv" &&
+        allowedCategories.includes((i.category || "").toLowerCase().trim())
+    );
     addonInstance.movies = [];
     addonInstance.series = [];
   } else {
-    // JSON API mode (Live TV only - VOD/Series skipped for fast Vercel loading)
+    // JSON API mode (Live TV only - filtered to shortlisted categories)
     const base = `${xtreamUrl}/player_api.php?username=${encodeURIComponent(xtreamUsername)}&password=${encodeURIComponent(xtreamPassword)}`;
     const [liveResp, liveCatsResp] = await Promise.all([
       fetch(`${base}&action=get_live_streams`, { timeout: 30000 }),
@@ -67,12 +120,6 @@ async function fetchData(addonInstance) {
       /* ignore */
     }
 
-        const allowedCategories = [
-      // Paste up to 40 exact category_name strings from get_live_categories here, e.g.:
-      // "CA | ENGLISH",
-      // "IN | BENGALI",
-    ].map((c) => c.toLowerCase());
-
     addonInstance.channels = (Array.isArray(live) ? live : [])
       .map((s) => {
         const cat =
@@ -93,11 +140,8 @@ async function fetchData(addonInstance) {
         };
       })
       .filter((ch) =>
-        allowedCategories.length === 0
-          ? true
-          : allowedCategories.includes(ch.category.toLowerCase())
+        allowedCategories.includes((ch.category || "").toLowerCase().trim())
       );
-
 
     addonInstance.movies = [];
     addonInstance.series = [];
