@@ -463,7 +463,7 @@ class M3UEPGAddon {
         return meta;
     }
 
-    getStream(id) {
+      getStream(id) {
         // Episode streams
         if (id.startsWith('iptv_series_ep_')) {
             const epEntry = this.lookupEpisodeById(id);
@@ -474,6 +474,23 @@ class M3UEPGAddon {
                 behaviorHints: { notWebReady: true }
             };
         }
+        const all = [...this.channels, ...this.movies];
+        const item = all.find(i => i.id === id);
+        if (!item) return null;
+        return {
+            url: item.url,
+            title: item.type === 'tv' ? `${item.name} - Live` : item.name,
+            behaviorHints: {
+                notWebReady: true,
+                proxyHeaders: {
+                    request: {
+                        "User-Agent": "IPTVSmartersPro"
+                    }
+                }
+            }
+        };
+    }
+
         const all = [...this.channels, ...this.movies];
         const item = all.find(i => i.id === id);
         if (!item) return null;
