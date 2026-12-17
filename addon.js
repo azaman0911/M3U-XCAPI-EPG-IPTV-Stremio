@@ -463,7 +463,7 @@ class M3UEPGAddon {
         return meta;
     }
 
-      getStream(id) {
+          getStream(id) {
         // Episode streams
         if (id.startsWith('iptv_series_ep_')) {
             const epEntry = this.lookupEpisodeById(id);
