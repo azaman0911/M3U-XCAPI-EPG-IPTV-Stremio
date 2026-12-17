@@ -223,7 +223,7 @@ class M3UEPGAddon {
                 const matches = line.match(/#EXTINF:(-?\d+)(?:\s+(.*))?,(.*)/);
                 if (matches) {
                     currentItem = {
-                        duration: parseInt(matches[1]),
+                        duration: parseInt(matches[1], 10),
                         attributes: this.parseAttributes(matches[2] || ''),
                         name: (matches[3] || '').trim()
                     };
@@ -256,373 +256,559 @@ class M3UEPGAddon {
                 currentItem = null;
             }
         }
+        const ms = Date.now() - startTs;
+        this.log.debug('M3U parsed', { lines: lines.length, items: items.length, ms });
+        return items;
+    }
 
-const ms = Date.now() - startTs;
-this.log.debug('M3U parsed', { lines: lines.length, items: items.length, ms });
-return items;
+    parseAttributes(str) {
+        const attrs = {};
+        const regex = /(\w+(?:-\w+)*)="([^"]*)"/g;
+        let m;
+        while ((m = regex.exec(str)) !== null) attrs[m[1]] = m[2];
+        return attrs;
+    }
+
+    isMovieFormat(name) {
+        return [/\(\d{4}\)/, /\d{4}\./, /HD$|FHD$|4K$/i].some(p => p.test(name));
+    }
+
+    async parseEPG(content) {
+        const start = Date.now();
+        try {
+            const xml2js = require('xml2js');
+            const parser = new xml2js.Parser();
+            const result = await parser.parseStringPromise(content);
+            const epgData = {};
+            if (result.tv && result.tv.programme) {
+                for (const prog of result.tv.programme) {
+                    const ch = prog.$.channel;
+                    if (!epgData[ch]) epgData[ch] = [];
+                    epgData[ch].push({
+                        start: prog.$.start,
+                        stop: prog.$.stop,
+                        title: prog.title ? prog.title[0]._ || prog.title[0] : 'Unknown',
+                        desc: prog.desc ? prog.desc[0]._ || prog.desc[0] : ''
+                    });
+                }
+            }
+            this.log.debug('EPG parsed', {
+                channels: Object.keys(epgData).length,
+                programmes: Object.values(epgData).reduce((a, b) => a + b.length, 0),
+                ms: Date.now() - start
+            });
+            return epgData;
+        } catch (e) {
+            this.log.warn('EPG parse failed', e.message);
+            return {};
+        }
+    }
+
+    parseEPGTime(s) {
+        if (!s) return new Date();
+        const m = s.match(/^(\d{14})(?:\s*([+\-]\d{4}))?/);
+        if (m) {
+            const base = m[1];
+            const tz = m[2] || null;
+            const year = parseInt(base.slice(0, 4), 10);
+            const month = parseInt(base.slice(4, 6), 10) - 1;
+            const day = parseInt(base.slice(6, 8), 10);
+            const hour = parseInt(base.slice(8, 10), 10);
+            const min = parseInt(base.slice(10, 12), 10);
+            const sec = parseInt(base.slice(12, 14), 10);
+            let date;
+            if (tz) {
+                const iso = `${year}-${(month + 1).toString().padStart(2, '0')}-${day.toString().padStart(2, '0')}T${hour.toString().padStart(2, '0')}:${min.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}${tz}`;
+                const parsed = new Date(iso);
+                if (!isNaN(parsed.getTime())) date = parsed;
+            }
+            if (!date) date = new Date(year, month, day, hour, min, sec);
+            if (this.config.epgOffsetHours) {
+                date = new Date(date.getTime() + this.config.epgOffsetHours * 3600000);
+            }
+            return date;
+        }
+        const d = new Date(s);
+        if (this.config.epgOffsetHours && !isNaN(d.getTime()))
+            return new Date(d.getTime() + this.config.epgOffsetHours * 3600000);
+        return d;
+    }
+
+    getCurrentProgram(channelId) {
+        if (!channelId || !this.epgData[channelId]) return null;
+        const now = new Date();
+        for (const p of this.epgData[channelId]) {
+            const start = this.parseEPGTime(p.start);
+            const stop = this.parseEPGTime(p.stop);
+            if (now >= start && now <= stop) {
+                return { title: p.title, description: p.desc, start, stop, startTime: start, stopTime: stop };
+            }
+        }
+        return null;
+    }
+
+    getUpcomingPrograms(channelId, limit = 5) {
+        if (!channelId || !this.epgData[channelId]) return [];
+        const now = new Date();
+        const upcoming = [];
+        for (const p of this.epgData[channelId]) {
+            const start = this.parseEPGTime(p.start);
+            if (start > now && upcoming.length < limit) {
+                upcoming.push({
+                    title: p.title,
+                    description: p.desc,
+                    startTime: start,
+                    stopTime: this.parseEPGTime(p.stop)
+                });
+            }
+        }
+        return upcoming.sort((a, b) => a.startTime - b.startTime);
+    }
+
+    async ensureSeriesInfo(seriesId) {
+        if (!seriesId) return null;
+        if (this.seriesInfoCache.has(seriesId)) return this.seriesInfoCache.get(seriesId);
+
+        try {
+            const providerModule = require(`./src/js/providers/${this.providerName}Provider.js`);
+            if (typeof providerModule.fetchSeriesInfo === 'function') {
+                const info = await providerModule.fetchSeriesInfo(this, seriesId);
+                this.seriesInfoCache.set(seriesId, info);
+                return info;
+            }
+        } catch (e) {
+            this.log.warn('Series info fetch failed', seriesId, e.message);
+        }
+        const empty = { videos: [] };
+        this.seriesInfoCache.set(seriesId, empty);
+        return empty;
+    }
+
+    async updateData(force = false) {
+        const now = Date.now();
+        if (!force && CACHE_ENABLED) {
+            if (this.lastUpdate && now - this.lastUpdate < this.updateInterval) {
+                this.log.debug('Skip update (global interval)');
+                return;
+            }
+            if ((this.channels.length || this.movies.length || this.series.length) && now - this.lastUpdate < 900000) {
+                this.log.debug('Skip update (recent minor interval)');
+                return;
+            }
+        }
+        try {
+            const start = Date.now();
+            const providerModule = require(`./src/js/providers/${this.providerName}Provider.js`);
+            await providerModule.fetchData(this);
+            this.lastUpdate = Date.now();
+            if (CACHE_ENABLED) await this.saveToCache();
+            this.buildGenresInManifest();
+            this.log.debug('Data update complete', {
+                channels: this.channels.length,
+                movies: this.movies.length,
+                series: this.series.length,
+                ms: Date.now() - start
+            });
+        } catch (e) {
+            this.log.error('[UPDATE] Failed:', e.message);
+        }
+    }
+
+    deriveFallbackLogoUrl(item) {
+        const logoAttr = item.attributes?.['tvg-logo'];
+        if (logoAttr && logoAttr.trim()) return logoAttr;
+        const tvgId = item.attributes?.['tvg-id'] || item.attributes?.['tvg-name'];
+        if (!tvgId)
+            return `https://via.placeholder.com/300x400/333333/FFFFFF?text=${encodeURIComponent(item.name)}`;
+        return `logo/${encodeURIComponent(tvgId)}.png`;
+    }
+
+    generateMetaPreview(item) {
+        const meta = { id: item.id, type: item.type, name: item.name };
+        if (item.type === 'tv') {
+            const epgId = item.attributes?.['tvg-id'] || item.attributes?.['tvg-name'];
+            const current = this.getCurrentProgram(epgId);
+            meta.description = current
+                ? `Now: ${current.title}${current.description ? `\n${current.description}` : ''}`
+                : 'Live Channel';
+            meta.poster = this.deriveFallbackLogoUrl(item);
+            meta.genres = item.category
+                ? [item.category]
+                : (item.attributes?.['group-title'] ? [item.attributes['group-title']] : ['Live TV']);
+            meta.runtime = 'Live';
+        } else if (item.type === 'movie') {
+            meta.poster = item.poster ||
+                item.attributes?.['tvg-logo'] ||
+                `https://via.placeholder.com/300x450/CC6600/FFFFFF?text=${encodeURIComponent(item.name)}`;
+            meta.year = item.year;
+            if (!meta.year) {
+                const m = item.name.match(/\((\d{4})\)/);
+                if (m) meta.year = parseInt(m[1], 10);
+            }
+            meta.description = item.plot || item.attributes?.['plot'] || `Movie: ${item.name}`;
+            meta.genres = item.attributes?.['group-title'] ? [item.attributes['group-title']] : ['Movie'];
+        } else if (item.type === 'series') {
+            meta.poster = item.poster ||
+                item.attributes?.['tvg-logo'] ||
+                `https://via.placeholder.com/300x450/3366CC/FFFFFF?text=${encodeURIComponent(item.name)}`;
+            meta.description = item.plot || item.attributes?.['plot'] || 'Series / Show';
+            meta.genres = item.category
+                ? [item.category]
+                : (item.attributes?.['group-title'] ? [item.attributes['group-title']] : ['Series']);
+        }
+        return meta;
+    }
+
+    getStream(id) {
+        if (id.startsWith('iptv_series_ep_')) {
+            const epEntry = this.lookupEpisodeById(id);
+            if (!epEntry) return null;
+            return {
+                url: epEntry.url,
+                title: `${epEntry.title || 'Episode'}${epEntry.season ? ` S${epEntry.season}E${epEntry.episode}` : ''}`,
+                behaviorHints: { notWebReady: true }
+            };
+        }
+        const all = [...this.channels, ...this.movies];
+        const item = all.find(i => i.id === id);
+        if (!item) return null;
+        return {
+            url: item.url,
+            title: item.type === 'tv' ? `${item.name} - Live` : item.name,
+            behaviorHints: {
+                notWebReady: true,
+                proxyHeaders: {
+                    request: {
+                        "User-Agent": "IPTVSmartersPro"
+                    }
+                }
+            }
+        };
+    }
+
+    lookupEpisodeById(epId) {
+        for (const [, info] of this.seriesInfoCache.entries()) {
+            if (info && Array.isArray(info.videos)) {
+                const found = info.videos.find(v => v.id === epId);
+                if (found) return found;
+            }
+        }
+        for (const arr of this.directSeriesEpisodeIndex.values()) {
+            const found = arr.find(v => v.id === epId);
+            if (found) return found;
+        }
+        return null;
+    }
+
+    async buildSeriesMeta(seriesItem) {
+        const seriesIdRaw = seriesItem.series_id || seriesItem.id.replace(/^iptv_series_/, '');
+        const info = await this.ensureSeriesInfo(seriesIdRaw);
+        const videos = (info?.videos || []).map(v => {
+            let released = v.released || undefined;
+            if (released && typeof released === 'string') {
+                if (/^\d{9,13}$/.test(released)) {
+                    const ts = released.length <= 10
+                        ? parseInt(released, 10) * 1000
+                        : parseInt(released, 10);
+                    const d = new Date(ts);
+                    released = !isNaN(d.getTime()) ? d.toISOString() : undefined;
+                } else if (!released.includes('T') && !released.includes('Z')) {
+                    const d = new Date(released);
+                    released = !isNaN(d.getTime()) ? d.toISOString() : undefined;
+                }
+            }
+            const video = {
+                id: v.id,
+                title: v.title,
+                season: v.season,
+                episode: v.episode,
+                thumbnail: v.thumbnail || seriesItem.poster || seriesItem.attributes?.['tvg-logo']
+            };
+            if (released) video.released = released;
+            return video;
+        });
+
+        return {
+            id: seriesItem.id,
+            type: 'series',
+            name: seriesItem.name,
+            poster: seriesItem.poster ||
+                seriesItem.attributes?.['tvg-logo'] ||
+                `https://via.placeholder.com/300x450/3366CC/FFFFFF?text=${encodeURIComponent(seriesItem.name)}`,
+            description: seriesItem.plot || seriesItem.attributes?.['plot'] || 'Series / Show',
+            genres: seriesItem.category
+                ? [seriesItem.category]
+                : (seriesItem.attributes?.['group-title'] ? [seriesItem.attributes['group-title']] : ['Series']),
+            videos
+        };
+    }
+
+    async getDetailedMetaAsync(id, type) {
+        if (type === 'series' || id.startsWith('iptv_series_')) {
+            const seriesItem = this.series.find(s => s.id === id);
+            if (!seriesItem) return null;
+            return await this.buildSeriesMeta(seriesItem);
+        }
+        return this.getDetailedMeta(id);
+    }
+
+    getDetailedMeta(id) {
+        const all = [...this.channels, ...this.movies];
+        const item = all.find(i => i.id === id);
+        if (!item) return null;
+        if (item.type === 'tv') {
+            const epgId = item.attributes?.['tvg-id'] || item.attributes?.['tvg-name'];
+            const current = this.getCurrentProgram(epgId);
+            const upcoming = this.getUpcomingPrograms(epgId, 3);
+            let description = `CHANNEL: ${item.name}`;
+            if (current) {
+                const start = current.startTime?.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) || '';
+                const end = current.stopTime?.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) || '';
+                description += `\n\nNOW: ${current.title}${start && end ? ` (${start}-${end})` : ''}`;
+                if (current.description) description += `\n\n${current.description}`;
+            }
+            if (upcoming.length) {
+                description += '\n\nUPCOMING:\n';
+                for (const p of upcoming) {
+                    description += `${p.startTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} - ${p.title}\n`;
+                }
+            }
+            return {
+                id: item.id,
+                type: 'tv',
+                name: item.name,
+                poster: this.deriveFallbackLogoUrl(item),
+                description,
+                genres: item.category
+                    ? [item.category]
+                    : (item.attributes?.['group-title'] ? [item.attributes['group-title']] : ['Live TV']),
+                runtime: 'Live'
+            };
+        } else {
+            let year = item.year;
+            if (!year) {
+                const m = item.name.match(/\((\d{4})\)/);
+                if (m) year = parseInt(m[1], 10);
+            }
+            const description = item.plot || item.attributes?.['plot'] || `Movie: ${item.name}`;
+            return {
+                id: item.id,
+                type: 'movie',
+                name: item.name,
+                poster: item.poster || item.attributes?.['tvg-logo'] ||
+                    `https://via.placeholder.com/300x450/CC6600/FFFFFF?text=${encodeURIComponent(item.name)}`,
+                description,
+                genres: item.attributes?.['group-title'] ? [item.attributes['group-title']] : ['Movie'],
+                year
+            };
+        }
+    }
 }
-parseAttributes(str) {
-const attrs = {};
-const regex = /(\w+(?:-\w+))="([^"])"/g;
-let m;
-while ((m = regex.exec(str)) !== null) attrs[m[1]] = m[2];
-return attrs;
-}
-isMovieFormat(name) {
-return [/\d{4}/, /\d{4}./, /HD$|FHD$|4K$/i].some(p => p.test(name));
-}
-async parseEPG(content) {
-const start = Date.now();
-try {
-const xml2js = require('xml2js');
-const parser = new xml2js.Parser();
-const result = await parser.parseStringPromise(content);
-const epgData = {};
-if (result.tv && result.tv.programme) {
-for (const prog of result.tv.programme) {
-const ch = prog.$.channel;
-if (!epgData[ch]) epgData[ch] = [];
-epgData[ch].push({
-start: prog.$.start,
-stop: prog.$.stop,
-title: prog.title ? prog.title[0]._ || prog.title[0] : 'Unknown',
-desc: prog.desc ? prog.desc[0]._ || prog.desc[0] : ''
-});
-}
-}
-this.log.debug('EPG parsed', {
-channels: Object.keys(epgData).length,
-programmes: Object.values(epgData).reduce((a, b) => a + b.length, 0),
-ms: Date.now() - start
-});
-return epgData;
-} catch (e) {
-this.log.warn('EPG parse failed', e.message);
-return {};
-}
-}
-parseEPGTime(s) {
-if (!s) return new Date();
-const m = s.match(/^(\d{14})(?:\s*([+-]\d{4}))?/);
-if (m) {
-const base = m[1];
-const tz = m[2] || null;
-const year = parseInt(base.slice(0, 4), 10);
-const month = parseInt(base.slice(4, 6), 10) - 1;
-const day = parseInt(base.slice(6, 8), 10);
-const hour = parseInt(base.slice(8, 10), 10);
-const min = parseInt(base.slice(10, 12), 10);
-const sec = parseInt(base.slice(12, 14), 10);
-let date;
-if (tz) {
-const iso = ${year}-${(month + 1).toString().padStart(2, '0')}-${day.toString().padStart(2, '0')}T${hour.toString().padStart(2, '0')}:${min.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}${tz};
-const parsed = new Date(iso);
-if (!isNaN(parsed.getTime())) date = parsed;
-}
-if (!date) date = new Date(year, month, day, hour, min, sec);
-if (this.config.epgOffsetHours) {
-date = new Date(date.getTime() + this.config.epgOffsetHours * 3600000);
-}
-return date;
-}
-const d = new Date(s);
-if (this.config.epgOffsetHours && !isNaN(d.getTime()))
-return new Date(d.getTime() + this.config.epgOffsetHours * 3600000);
-return d;
-}
-getCurrentProgram(channelId) {
-if (!channelId || !this.epgData[channelId]) return null;
-const now = new Date();
-for (const p of this.epgData[channelId]) {
-const start = this.parseEPGTime(p.start);
-const stop = this.parseEPGTime(p.stop);
-if (now >= start && now <= stop) {
-return { title: p.title, description: p.desc, start, stop, startTime: start, stopTime: stop };
-}
-}
-return null;
-}
-getUpcomingPrograms(channelId, limit = 5) {
-if (!channelId || !this.epgData[channelId]) return [];
-const now = new Date();
-const upcoming = [];
-for (const p of this.epgData[channelId]) {
-const start = this.parseEPGTime(p.start);
-if (start > now && upcoming.length < limit) {
-upcoming.push({
-title: p.title,
-description: p.desc,
-startTime: start,
-stopTime: this.parseEPGTime(p.stop)
-});
-}
-}
-return upcoming.sort((a, b) => a.startTime - b.startTime);
-}
-async ensureSeriesInfo(seriesId) {
-if (!seriesId) return null;
-if (this.seriesInfoCache.has(seriesId)) return this.seriesInfoCache.get(seriesId);
-try {
-const providerModule = require(./src/js/providers/${this.providerName}Provider.js);
-if (typeof providerModule.fetchSeriesInfo === 'function') {
-const info = await providerModule.fetchSeriesInfo(this, seriesId);
-this.seriesInfoCache.set(seriesId, info);
-return info;
-}
-} catch (e) {
-this.log.warn('Series info fetch failed', seriesId, e.message);
-}
-const empty = { videos: [] };
-this.seriesInfoCache.set(seriesId, empty);
-return empty;
-}
-async updateData(force = false) {
-const now = Date.now();
-if (!force && CACHE_ENABLED) {
-if (this.lastUpdate && now - this.lastUpdate < this.updateInterval) {
-this.log.debug('Skip update (global interval)');
-return;
-}
-if ((this.channels.length || this.movies.length || this.series.length) && now - this.lastUpdate < 900000) {
-this.log.debug('Skip update (recent minor interval)');
-return;
-}
-}
-try {
-const start = Date.now();
-const providerModule = require(./src/js/providers/${this.providerName}Provider.js);
-await providerModule.fetchData(this);
-this.lastUpdate = Date.now();
-if (CACHE_ENABLED) await this.saveToCache();
-this.buildGenresInManifest();
-this.log.debug('Data update complete', {
-channels: this.channels.length,
-movies: this.movies.length,
-series: this.series.length,
-ms: Date.now() - start
-});
-} catch (e) {
-this.log.error('[UPDATE] Failed:', e.message);
-}
-}
-deriveFallbackLogoUrl(item) {
-const logoAttr = item.attributes?.['tvg-logo'];
-if (logoAttr && logoAttr.trim()) return logoAttr;
-const tvgId = item.attributes?.['tvg-id'] || item.attributes?.['tvg-name'];
-if (!tvgId)
-return https://placeholder.com{encodeURIComponent(item.name)};
-return logo/${encodeURIComponent(tvgId)}.png;
-}
-generateMetaPreview(item) {
-const meta = { id: item.id, type: item.type, name: item.name };
-if (item.type === 'tv') {
-const epgId = item.attributes?.['tvg-id'] || item.attributes?.['tvg-name'];
-const current = this.getCurrentProgram(epgId);
-meta.description = current
-? Now: ${current.title}${current.description ? \n${current.description} : ''}
-: 'Live Channel';
-meta.poster = this.deriveFallbackLogoUrl(item);
-meta.genres = item.category
-? [item.category]
-: (item.attributes?.['group-title'] ? [item.attributes['group-title']] : ['Live TV']);
-meta.runtime = 'Live';
-} else if (item.type === 'movie') {
-meta.poster = item.poster ||
-item.attributes?.['tvg-logo'] ||
-https://placeholder.com{encodeURIComponent(item.name)};
-meta.year = item.year;
-if (!meta.year) {
-const m = item.name.match(/(\d{4})/);
-if (m) meta.year = parseInt(m[1]);
-}
-meta.description = item.plot || item.attributes?.['plot'] || Movie: ${item.name};
-meta.genres = item.attributes?.['group-title'] ? [item.attributes['group-title']] : ['Movie'];
-} else if (item.type === 'series') {
-meta.poster = item.poster ||
-item.attributes?.['tvg-logo'] ||
-https://placeholder.com{encodeURIComponent(item.name)};
-meta.description = item.plot || item.attributes?.['plot'] || 'Series / Show';
-meta.genres = item.category
-? [item.category]
-: (item.attributes?.['group-title'] ? [item.attributes['group-title']] : ['Series']);
-}
-return meta;
-}
-getStream(id) {
-if (id.startsWith('iptv_series_ep_')) {
-const epEntry = this.lookupEpisodeById(id);
-if (!epEntry) return null;
-return {
-url: epEntry.url,
-title: ${epEntry.title || 'Episode'}${epEntry.season ?  S${epEntry.season}E${epEntry.episode} : ''},
-behaviorHints: { notWebReady: true }
-};
-}
-const all = [...this.channels, ...this.movies];
-const item = all.find(i => i.id === id);
-if (!item) return null;
-return {
-url: item.url,
-title: item.type === 'tv' ? ${item.name} - Live : item.name,
-behaviorHints: {
-notWebReady: true,
-proxyHeaders: {
-request: {
-"User-Agent": "IPTVSmartersPro"
-}
-}
-}
-};
-}
-lookupEpisodeById(epId) {
-for (const [, info] of this.seriesInfoCache.entries()) {
-if (info && Array.isArray(info.videos)) {
-const found = info.videos.find(v => v.id === epId);
-if (found) return found;
-}
-}
-for (const arr of this.directSeriesEpisodeIndex.values()) {
-const found = arr.find(v => v.id === epId);
-if (found) return found;
-}
-return null;
-}
-async buildSeriesMeta(seriesItem) {
-const seriesIdRaw = seriesItem.series_id || seriesItem.id.replace(/^iptv_series_/, '');
-const info = await this.ensureSeriesInfo(seriesIdRaw);
-const videos = (info?.videos || []).map(v => {
-let released = v.released || undefined;
-if (released && typeof released === 'string') {
-if (/^\d{9,13}$/.test(released)) {
-const ts = released.length <= 10
-? parseInt(released, 10) * 1000
-: parseInt(released, 10);
-const d = new Date(ts);
-released = !isNaN(d.getTime()) ? d.toISOString() : undefined;
-} else if (!released.includes('T') && !released.includes('Z')) {
-const d = new Date(released);
-released = !isNaN(d.getTime()) ? d.toISOString() : undefined;
-}
-}
-const video = {
-id: v.id,
-title: v.title,
-season: v.season,
-episode: v.episode,
-thumbnail: v.thumbnail || seriesItem.poster || seriesItem.attributes?.['tvg-logo']
-};
-if (released) video.released = released;
-return video;
-});
-return {
-id: seriesItem.id,
-type: 'series',
-name: seriesItem.name,
-poster: seriesItem.poster ||
-seriesItem.attributes?.['tvg-logo'] ||
-https://placeholder.com{encodeURIComponent(seriesItem.name)},
-description: seriesItem.plot || seriesItem.attributes?.['plot'] || 'Series / Show',
-genres: seriesItem.category
-? [seriesItem.category]
-: (seriesItem.attributes?.['group-title'] ? [seriesItem.attributes['group-title']] : ['Series']),
-videos
-};
-}
-async getDetailedMetaAsync(id, type) {
-if (type === 'series' || id.startsWith('iptv_series_')) {
-const seriesItem = this.series.find(s => s.id === id);
-if (!seriesItem) return null;
-return await this.buildSeriesMeta(seriesItem);
-}
-return this.getDetailedMeta(id);
-}
-getDetailedMeta(id) {
-const item = [...this.channels, ...this.movies].find(i => i.id === id);
-if (!item) return null;
-if (item.type === 'tv') {
-const epgId = item.attributes?.['tvg-id'] || item.attributes?.['tvg-name'];
-const nowProg = this.getCurrentProgram(epgId);
-const nextList = this.getUpcomingPrograms(epgId, 3);
-let desc = CHANNEL: ${item.name};
-if (nowProg) desc += \n\nNOW: ${nowProg.title};
-if (nextList.length) desc += '\n\nUPCOMING:\n' + nextList.map(p => p.title).join('\n');
-return {
-id: item.id,
-type: 'tv',
-name: item.name,
-poster: this.deriveFallbackLogoUrl(item),
-description: desc,
-genres: [item.category || 'Live TV'],
-runtime: 'Live'
-};
-}
-return {
-id: item.id,
-type: 'movie',
-name: item.name,
-poster: item.poster || this.deriveFallbackLogoUrl(item),
-description: item.plot || item.name
-};
-}
-}
+
 async function createAddon(config) {
-const manifest = {
-id: ADDON_ID,
-version: "2.0.0",
-name: ADDON_NAME,
-description: "IPTV Stremio Addon",
-resources: ["catalog", "stream", "meta"],
-types: ["tv", "movie", "series"],
-catalogs: [
-{ type: 'tv', id: 'iptv_channels', name: 'IPTV Channels', extra: [{ name: 'genre' }, { name: 'search' }, { name: 'skip' }], genres: [] },
-{ type: 'movie', id: 'iptv_movies', name: 'IPTV Movies', extra: [{ name: 'genre' }, { name: 'search' }, { name: 'skip' }], genres: [] },
-{ type: 'series', id: 'iptv_series', name: 'IPTV Series', extra: [{ name: 'genre' }, { name: 'search' }, { name: 'skip' }], genres: [] }
-],
-idPrefixes: ["iptv_"],
-behaviorHints: { configurable: true, configurationRequired: false }
-};
-const cacheKey = createCacheKey(config);
-if (CACHE_ENABLED && buildPromiseCache.has(cacheKey)) return buildPromiseCache.get(cacheKey);
-const buildPromise = (async () => {
-const addonInstance = new M3UEPGAddon(config, manifest);
-await addonInstance.loadFromCache();
-if (!addonInstance.lastUpdate || (Date.now() - addonInstance.lastUpdate > addonInstance.updateInterval)) {
-await addonInstance.updateData(true).catch(e => console.error('[ADDON] Update failed:', e));
+    const manifest = {
+        id: ADDON_ID,
+        version: "2.0.0",
+        name: ADDON_NAME,
+        description: "IPTV addon (M3U / EPG / Xtream) with encrypted configs, caching & series support (Xtream + Direct)",
+        resources: ["catalog", "stream", "meta"],
+        types: ["tv", "movie", "series"],
+        catalogs: [
+            {
+                type: 'tv',
+                id: 'iptv_channels',
+                name: 'IPTV Channels',
+                extra: [{ name: 'genre' }, { name: 'search' }, { name: 'skip' }],
+                genres: []
+            },
+            {
+                type: 'movie',
+                id: 'iptv_movies',
+                name: 'IPTV Movies',
+                extra: [{ name: 'genre' }, { name: 'search' }, { name: 'skip' }],
+                genres: []
+            },
+            {
+                type: 'series',
+                id: 'iptv_series',
+                name: 'IPTV Series',
+                extra: [{ name: 'genre' }, { name: 'search' }, { name: 'skip' }],
+                genres: []
+            }
+        ],
+        idPrefixes: ["iptv_"],
+        behaviorHints: {
+            configurable: true,
+            configurationRequired: false
+        }
+    };
+
+    config.instanceId = config.instanceId ||
+        (crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(8).toString('hex'));
+
+    const cacheKey = createCacheKey(config);
+    const debugFlag = !!config.debug || DEBUG_ENV;
+    if (debugFlag) {
+        console.log('[DEBUG] createAddon start', { cacheKey, provider: config.provider, includeSeries: config.includeSeries !== false });
+    } else {
+        console.log(`[ADDON] Cache ${CACHE_ENABLED ? 'ENABLED' : 'DISABLED'} for config ${cacheKey}`);
+    }
+
+    if (CACHE_ENABLED && buildPromiseCache.has(cacheKey)) {
+        if (debugFlag) console.log('[DEBUG] Reusing build promise', cacheKey);
+        return buildPromiseCache.get(cacheKey);
+    }
+
+    const buildPromise = (async () => {
+        const addonInstance = new M3UEPGAddon(config, manifest);
+        await addonInstance.loadFromCache();
+        try {
+            if (!addonInstance.lastUpdate || (Date.now() - addonInstance.lastUpdate > addonInstance.updateInterval)) {
+                await addonInstance.updateData(true);
+            }
+        } catch (e) {
+            console.error('[ADDON] Initial update failed:', e);
+        }
+        addonInstance.buildGenresInManifest();
+
+        const builder = new addonBuilder(manifest);
+
+        builder.defineCatalogHandler(async (args) => {
+            const start = Date.now();
+            try {
+                addonInstance.updateData().catch(() => { });
+
+                let items = [];
+                if (args.type === 'tv' && args.id === 'iptv_channels') {
+                    items = addonInstance.channels;
+                } else if (args.type === 'movie' && args.id === 'iptv_movies') {
+                    items = addonInstance.movies;
+                } else if (args.type === 'series' && args.id === 'iptv_series') {
+                    if (addonInstance.config.includeSeries !== false)
+                        items = addonInstance.series;
+                }
+
+                const extra = args.extra || {};
+                let filtered = items;
+
+                if (extra.genre && extra.genre !== 'All Channels') {
+                    filtered = filtered.filter(i => {
+                        const cat = i.category || i.attributes?.['group-title'];
+                        return cat === extra.genre;
+                    });
+                }
+
+                if (extra.search) {
+                    const q = extra.search.toLowerCase();
+                    filtered = filtered.filter(i => i.name.toLowerCase().includes(q));
+                }
+
+                const skip = extra.skip ? parseInt(extra.skip, 10) : 0;
+                const metas = filtered.slice(skip, skip + 100).map(i => addonInstance.generateMetaPreview(i));
+
+                if (addonInstance.config.debug) {
+                    console.log('[DEBUG] Catalog handler', {
+                        type: args.type,
+                        id: args.id,
+                        genre: extra.genre,
+                        totalItems: items.length,
+                        filtered: filtered.length,
+                        returned: metas.length,
+                        skip,
+                        ms: Date.now() - start
+                    });
+                }
+                return { metas };
+            } catch (e) {
+                console.error('[CATALOG] Error', e);
+                return { metas: [] };
+            }
+        });
+
+        builder.defineStreamHandler(async ({ type, id }) => {
+            try {
+                if (id.startsWith('iptv_series_ep_')) {
+                    const stream = addonInstance.getStream(id);
+                    if (!stream) return { streams: [] };
+                    if (addonInstance.config.debug) {
+                        console.log('[DEBUG] Series Episode Stream request', { id, url: stream.url });
+                    }
+                    return { streams: [stream] };
+                }
+                const stream = addonInstance.getStream(id);
+                if (!stream) return { streams: [] };
+                if (addonInstance.config.debug) {
+                    console.log('[DEBUG] Stream request', { id, url: stream.url });
+                }
+                return { streams: [stream] };
+            } catch (e) {
+                console.error('[STREAM] Error', e);
+                return { streams: [] };
+            }
+        });
+
+        builder.defineMetaHandler(async ({ type, id }) => {
+            try {
+                if (addonInstance.config.debug) {
+                    console.log('[DEBUG] Meta handler called', { type, id, seriesCount: addonInstance.series.length });
+                }
+                if (type === 'series' || id.startsWith('iptv_series_')) {
+                    const meta = await addonInstance.getDetailedMetaAsync(id, 'series');
+                    if (addonInstance.config.debug) {
+                        console.log('[DEBUG] Series meta result', { id, found: !!meta, videos: meta?.videos?.length });
+                    }
+                    if (!meta) {
+                        const seriesItem = addonInstance.series.find(s => s.id === id);
+                        if (seriesItem) {
+                            const fallbackMeta = {
+                                id: seriesItem.id,
+                                type: 'series',
+                                name: seriesItem.name,
+                                poster: seriesItem.poster || seriesItem.attributes?.['tvg-logo'] ||
+                                    `https://via.placeholder.com/300x450/3366CC/FFFFFF?text=${encodeURIComponent(seriesItem.name)}`,
+                                description: seriesItem.plot || seriesItem.attributes?.['plot'] || 'Series / Show',
+                                genres: seriesItem.category
+                                    ? [seriesItem.category]
+                                    : (seriesItem.attributes?.['group-title'] ? [seriesItem.attributes['group-title']] : ['Series']),
+                                videos: []
+                            };
+                            if (addonInstance.config.debug) {
+                                console.log('[DEBUG] Series meta fallback used', { id, name: seriesItem.name });
+                            }
+                            return { meta: fallbackMeta };
+                        }
+                    }
+                    return { meta: meta || null };
+                }
+                const meta = addonInstance.getDetailedMeta(id);
+                if (addonInstance.config.debug) {
+                    console.log('[DEBUG] Meta request', { id, type, found: !!meta });
+                }
+                return { meta };
+            } catch (e) {
+                console.error('[META] Error', e);
+                return { meta: null };
+            }
+        });
+
+        const iface = builder.getInterface();
+
+        for (const catalog of manifest.catalogs) {
+            if (Array.isArray(catalog.genres) && catalog.genres.length > 0) {
+                if (Array.isArray(catalog.extra)) {
+                    const genreExtra = catalog.extra.find(e => e.name === 'genre');
+                    if (genreExtra) {
+                        genreExtra.options = [...catalog.genres];
+                    }
+                }
+            }
+        }
+
+        return iface;
+    })();
+
+    if (CACHE_ENABLED) buildPromiseCache.set(cacheKey, buildPromise);
+    return await buildPromise;
 }
-addonInstance.buildGenresInManifest();
-const builder = new addonBuilder(manifest);
-builder.defineCatalogHandler(async (args) => {
-addonInstance.updateData().catch(() => {});
-let items = args.id === 'iptv_channels' ? addonInstance.channels : (args.id === 'iptv_movies' ? addonInstance.movies : addonInstance.series);
-const extra = args.extra || {};
-if (extra.genre && extra.genre !== 'All Channels') {
-items = items.filter(i => (i.category || i.attributes?.['group-title']) === extra.genre);
-}
-if (extra.search) {
-const q = extra.search.toLowerCase();
-items = items.filter(i => i.name.toLowerCase().includes(q));
-}
-const skip = extra.skip ? parseInt(extra.skip, 10) : 0;
-return { metas: items.slice(skip, skip + 100).map(i => addonInstance.generateMetaPreview(i)) };
-});
-builder.defineStreamHandler(async ({ id }) => {
-const stream = addonInstance.getStream(id);
-return { streams: stream ? [stream] : [] };
-});
-builder.defineMetaHandler(async ({ type, id }) => {
-const meta = await addonInstance.getDetailedMetaAsync(id, type);
-return { meta: meta || null };
-});
-const iface = builder.getInterface();
-for (const catalog of manifest.catalogs) {
-if (Array.isArray(catalog.genres) && catalog.genres.length > 0 && Array.isArray(catalog.extra)) {
-const genreExtra = catalog.extra.find(e => e.name === 'genre');
-if (genreExtra) genreExtra.options = [...catalog.genres];
-}
-}
-return iface;
-})();
-if (CACHE_ENABLED) buildPromiseCache.set(cacheKey, buildPromise);
-return buildPromise;
-}
+
 module.exports = createAddon;
