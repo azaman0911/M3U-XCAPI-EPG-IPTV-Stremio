@@ -224,7 +224,7 @@ class M3UEPGAddon {
                     return aScore !== bScore ? aScore - bScore : a.localeCompare(b);
                 });
             }
-            catalog.genres = Array.isArray(groups) && groups.length > 46 ? groups.slice(0, 46) : groups;
+            catalog.genres = Array.isArray(groups) && groups.length > 100 ? groups.slice(0, 100) : groups;
         }
 
         if (tvCatalog) {
