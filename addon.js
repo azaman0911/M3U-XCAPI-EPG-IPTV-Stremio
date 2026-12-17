@@ -256,3 +256,282 @@ class M3UEPGAddon {
                 currentItem = null;
             }
         }
+const ms = Date.now() - startTs;
+this.log.debug('M3U parsed', { lines: lines.length, items: items.length, ms });
+return items;
+}
+parseAttributes(str) {
+const attrs = {};
+const regex = /(\w+(?:-\w+))="([^"])"/g;
+let m;
+while ((m = regex.exec(str)) !== null) attrs[m[1]] = m[2];
+return attrs;
+}
+isMovieFormat(name) {
+return [/\d{4}/, /\d{4}./, /HD$|FHD$|4K$/i].some(p => p.test(name));
+}
+async parseEPG(content) {
+const start = Date.now();
+try {
+const xml2js = require('xml2js');
+const parser = new xml2js.Parser();
+const result = await parser.parseStringPromise(content);
+const epgData = {};
+if (result.tv && result.tv.programme) {
+for (const prog of result.tv.programme) {
+const ch = prog.$.channel;
+if (!epgData[ch]) epgData[ch] = [];
+epgData[ch].push({
+start: prog.$.start,
+stop: prog.$.stop,
+title: prog.title ? prog.title[0]._ || prog.title[0] : 'Unknown',
+desc: prog.desc ? prog.desc[0]._ || prog.desc[0] : ''
+});
+}
+}
+this.log.debug('EPG parsed', {
+channels: Object.keys(epgData).length,
+programmes: Object.values(epgData).reduce((a, b) => a + b.length, 0),
+ms: Date.now() - start
+});
+return epgData;
+} catch (e) {
+this.log.warn('EPG parse failed', e.message);
+return {};
+}
+}
+parseEPGTime(s) {
+if (!s) return new Date();
+const m = s.match(/^(\d{14})(?:\s*([+-]\d{4}))?/);
+if (m) {
+const base = m[1];
+const tz = m[2] || null;
+const year = parseInt(base.slice(0, 4), 10);
+const month = parseInt(base.slice(4, 6), 10) - 1;
+const day = parseInt(base.slice(6, 8), 10);
+const hour = parseInt(base.slice(8, 10), 10);
+const min = parseInt(base.slice(10, 12), 10);
+const sec = parseInt(base.slice(12, 14), 10);
+let date;
+if (tz) {
+const iso = ${year}-${(month + 1).toString().padStart(2, '0')}-${day.toString().padStart(2, '0')}T${hour.toString().padStart(2, '0')}:${min.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}${tz};
+const parsed = new Date(iso);
+if (!isNaN(parsed.getTime())) date = parsed;
+}
+if (!date) date = new Date(year, month, day, hour, min, sec);
+if (this.config.epgOffsetHours) {
+date = new Date(date.getTime() + this.config.epgOffsetHours * 3600000);
+}
+return date;
+}
+const d = new Date(s);
+if (this.config.epgOffsetHours && !isNaN(d.getTime()))
+return new Date(d.getTime() + this.config.epgOffsetHours * 3600000);
+return d;
+}
+getCurrentProgram(channelId) {
+if (!channelId || !this.epgData[channelId]) return null;
+const now = new Date();
+for (const p of this.epgData[channelId]) {
+const start = this.parseEPGTime(p.start);
+const stop = this.parseEPGTime(p.stop);
+if (now >= start && now <= stop) {
+return { title: p.title, description: p.desc, start, stop, startTime: start, stopTime: stop };
+}
+}
+return null;
+}
+getUpcomingPrograms(channelId, limit = 5) {
+if (!channelId || !this.epgData[channelId]) return [];
+const now = new Date();
+const upcoming = [];
+for (const p of this.epgData[channelId]) {
+const start = this.parseEPGTime(p.start);
+if (start > now && upcoming.length < limit) {
+upcoming.push({
+title: p.title,
+description: p.desc,
+startTime: start,
+stopTime: this.parseEPGTime(p.stop)
+});
+}
+}
+return upcoming.sort((a, b) => a.startTime - b.startTime);
+}
+async ensureSeriesInfo(seriesId) {
+if (!seriesId) return null;
+if (this.seriesInfoCache.has(seriesId)) return this.seriesInfoCache.get(seriesId);
+try {
+const providerModule = require(./src/js/providers/${this.providerName}Provider.js);
+if (typeof providerModule.fetchSeriesInfo === 'function') {
+const info = await providerModule.fetchSeriesInfo(this, seriesId);
+this.seriesInfoCache.set(seriesId, info);
+return info;
+}
+} catch (e) {
+this.log.warn('Series info fetch failed', seriesId, e.message);
+}
+const empty = { videos: [] };
+this.seriesInfoCache.set(seriesId, empty);
+return empty;
+}
+async updateData(force = false) {
+const now = Date.now();
+if (!force && CACHE_ENABLED) {
+if (this.lastUpdate && now - this.lastUpdate < this.updateInterval) {
+this.log.debug('Skip update (global interval)');
+return;
+}
+if ((this.channels.length || this.movies.length || this.series.length) && now - this.lastUpdate < 900000) {
+this.log.debug('Skip update (recent minor interval)');
+return;
+}
+}
+try {
+const start = Date.now();
+const providerModule = require(./src/js/providers/${this.providerName}Provider.js);
+await providerModule.fetchData(this);
+this.lastUpdate = Date.now();
+if (CACHE_ENABLED) await this.saveToCache();
+this.buildGenresInManifest();
+this.log.debug('Data update complete', {
+channels: this.channels.length,
+movies: this.movies.length,
+series: this.series.length,
+ms: Date.now() - start
+});
+} catch (e) {
+this.log.error('[UPDATE] Failed:', e.message);
+}
+}
+deriveFallbackLogoUrl(item) {
+const logoAttr = item.attributes?.['tvg-logo'];
+if (logoAttr && logoAttr.trim()) return logoAttr;
+const tvgId = item.attributes?.['tvg-id'] || item.attributes?.['tvg-name'];
+if (!tvgId)
+return https://placeholder.com{encodeURIComponent(item.name)};
+return logo/${encodeURIComponent(tvgId)}.png;
+}
+generateMetaPreview(item) {
+const meta = { id: item.id, type: item.type, name: item.name };
+if (item.type === 'tv') {
+const epgId = item.attributes?.['tvg-id'] || item.attributes?.['tvg-name'];
+const current = this.getCurrentProgram(epgId);
+meta.description = current
+? Now: ${current.title}${current.description ? \n${current.description} : ''}
+: 'Live Channel';
+meta.poster = this.deriveFallbackLogoUrl(item);
+meta.genres = item.category
+? [item.category]
+: (item.attributes?.['group-title'] ? [item.attributes['group-title']] : ['Live TV']);
+meta.runtime = 'Live';
+} else if (item.type === 'movie') {
+meta.poster = item.poster ||
+item.attributes?.['tvg-logo'] ||
+https://placeholder.com{encodeURIComponent(item.name)};
+meta.year = item.year;
+if (!meta.year) {
+const m = item.name.match(/(\d{4})/);
+if (m) meta.year = parseInt(m[1]);
+}
+meta.description = item.plot || item.attributes?.['plot'] || Movie: ${item.name};
+meta.genres = item.attributes?.['group-title'] ? [item.attributes['group-title']] : ['Movie'];
+} else if (item.type === 'series') {
+meta.poster = item.poster ||
+item.attributes?.['tvg-logo'] ||
+https://placeholder.com{encodeURIComponent(item.name)};
+meta.description = item.plot || item.attributes?.['plot'] || 'Series / Show';
+meta.genres = item.category
+? [item.category]
+: (item.attributes?.['group-title'] ? [item.attributes['group-title']] : ['Series']);
+}
+return meta;
+}
+getStream(id) {
+if (id.startsWith('iptv_series_ep_')) {
+const epEntry = this.lookupEpisodeById(id);
+if (!epEntry) return null;
+return {
+url: epEntry.url,
+title: ${epEntry.title || 'Episode'}${epEntry.season ?  S${epEntry.season}E${epEntry.episode} : ''},
+behaviorHints: { notWebReady: true }
+};
+}
+const all = [...this.channels, ...this.movies];
+const item = all.find(i => i.id === id);
+if (!item) return null;
+return {
+url: item.url,
+title: item.type === 'tv' ? ${item.name} - Live : item.name,
+behaviorHints: {
+notWebReady: true,
+proxyHeaders: {
+request: {
+"User-Agent": "IPTVSmartersPro"
+}
+}
+}
+};
+}
+lookupEpisodeById(epId) {
+for (const [, info] of this.seriesInfoCache.entries()) {
+if (info && Array.isArray(info.videos)) {
+const found = info.videos.find(v => v.id === epId);
+if (found) return found;
+}
+}
+for (const arr of this.directSeriesEpisodeIndex.values()) {
+const found = arr.find(v => v.id === epId);
+if (found) return found;
+}
+return null;
+}
+async buildSeriesMeta(seriesItem) {
+const seriesIdRaw = seriesItem.series_id || seriesItem.id.replace(/^iptv_series_/, '');
+const info = await this.ensureSeriesInfo(seriesIdRaw);
+const videos = (info?.videos || []).map(v => {
+let released = v.released || undefined;
+if (released && typeof released === 'string') {
+if (/^\d{9,13}$/.test(released)) {
+const ts = released.length <= 10
+? parseInt(released, 10) * 1000
+: parseInt(released, 10);
+const d = new Date(ts);
+released = !isNaN(d.getTime()) ? d.toISOString() : undefined;
+} else if (!released.includes('T') && !released.includes('Z')) {
+const d = new Date(released);
+released = !isNaN(d.getTime()) ? d.toISOString() : undefined;
+}
+}
+const video = {
+id: v.id,
+title: v.title,
+season: v.season,
+episode: v.episode,
+thumbnail: v.thumbnail || seriesItem.poster || seriesItem.attributes?.['tvg-logo']
+};
+if (released) video.released = released;
+return video;
+});
+return {
+id: seriesItem.id,
+type: 'series',
+name: seriesItem.name,
+poster: seriesItem.poster ||
+seriesItem.attributes?.['tvg-logo'] ||
+https://placeholder.com{encodeURIComponent(seriesItem.name)},
+description: seriesItem.plot || seriesItem.attributes?.['plot'] || 'Series / Show',
+genres: seriesItem.category
+? [seriesItem.category]
+: (seriesItem.attributes?.['group-title'] ? [seriesItem.attributes['group-title']] : ['Series']),
+videos
+};
+}
+async getDetailedMetaAsync(id, type) {
+if (type === 'series' || id.startsWith('iptv_series_')) {
+const seriesItem = this.series.find(s => s.id === id);
+if (!seriesItem) return null;
+return await this.buildSeriesMeta(seriesItem);
+}
+return this.getDetailedMeta(id);
+}
