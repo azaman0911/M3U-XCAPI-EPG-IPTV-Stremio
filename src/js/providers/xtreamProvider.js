@@ -67,24 +67,37 @@ async function fetchData(addonInstance) {
       /* ignore */
     }
 
-    addonInstance.channels = (Array.isArray(live) ? live : []).map((s) => {
-      const cat =
-        liveCatMap[s.category_id] || s.category_name || s.category_id || "Live";
-      return {
-        id: `iptv_live_${s.stream_id}`,
-        name: s.name,
-        type: "tv",
-        url: `${xtreamUrl}/live/${xtreamUsername}/${xtreamPassword}/${s.stream_id}.m3u8`,
-        logo: s.stream_icon,
-        category: cat,
-        epg_channel_id: s.epg_channel_id,
-        attributes: {
-          "tvg-logo": s.stream_icon,
-          "tvg-id": s.epg_channel_id,
-          "group-title": cat,
-        },
-      };
-    });
+        const allowedCategories = [
+      // Paste up to 40 exact category_name strings from get_live_categories here, e.g.:
+      // "CA | ENGLISH",
+      // "IN | BENGALI",
+    ].map((c) => c.toLowerCase());
+
+    addonInstance.channels = (Array.isArray(live) ? live : [])
+      .map((s) => {
+        const cat =
+          liveCatMap[s.category_id] || s.category_name || s.category_id || "Live";
+        return {
+          id: `iptv_live_${s.stream_id}`,
+          name: s.name,
+          type: "tv",
+          url: `${xtreamUrl}/live/${xtreamUsername}/${xtreamPassword}/${s.stream_id}.ts`,
+          logo: s.stream_icon,
+          category: cat,
+          epg_channel_id: s.epg_channel_id,
+          attributes: {
+            "tvg-logo": s.stream_icon,
+            "tvg-id": s.epg_channel_id,
+            "group-title": cat,
+          },
+        };
+      })
+      .filter((ch) =>
+        allowedCategories.length === 0
+          ? true
+          : allowedCategories.includes(ch.category.toLowerCase())
+      );
+
 
     addonInstance.movies = [];
     addonInstance.series = [];
