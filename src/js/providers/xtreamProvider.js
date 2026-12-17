@@ -1,5 +1,5 @@
 // xtreamProvider.js
-// Modified to fetch Live TV + EPG only for your shortlisted categories
+// Modified to load all Live TV categories (skipping VOD/Series for fast Vercel loading)
 const fetch = require("node-fetch");
 
 async function fetchData(addonInstance) {
@@ -21,55 +21,6 @@ async function fetchData(addonInstance) {
   addonInstance.series = [];
   addonInstance.epgData = {};
 
-  const allowedCategories = [
-      "BENGALI | TV",
-      "BENGALI | MOVIES 24/7",
-      "SPORTS | CRICKET",
-      "SPORTS | FOOTBALL",
-      "SPORTS | ESPN+",
-      "SPORTS | MLS",
-      "SPORTS | RUGBY",
-      "SPORTS | INDIA",
-      "SPORTS | UK SPORTS",
-      "SPORTS | UK MIX",
-      "SPORTS | SKY UK 4K",
-      "SPORTS | FOX AUSTRALIA",
-      "SPORTS | DSTV SUPER FHD",
-      "SPORTS | F1 MOTOGP",
-      "SPORTS | GOLF",
-      "SPORTS | TENNIS",
-      "SPORTS | BEIN",
-      "SPORTS | ARABIC",
-      "SPORTS | SPORTS",
-      "SPORTS | SPARK",
-      "SPORTS | HUB SPORTS",
-      "SPORTS | UEFA TV",
-      "SPORTS | MAX",
-      "SPORTS | PEACOCK",
-      "SPORTS | PARAMOUNT",
-      "SPORTS | FANATIZ",
-      "SPORTS | MX (VIX)",
-      "SPORTS | STAN SPORTS",
-      "SPORTS | TSN +",
-      "SPORTS | SN+",
-      "SPORTS | CBC",
-      "SPORTS | MLB",
-      "SPORTS | UFC",
-      "SPORTS | MILB",
-      "SPORTS | WNBA",
-      "SPORTS | TC +",
-      "SPORTS | TTV",
-      "SPORTS | NBA",
-      "SPORTS | TRILLER TV",
-      "SPORTS | UK (MAX)",
-      "SPORTS | FLSP",
-      "SPORTS | TDMAX+",
-      "SPORTS | K+",
-      "SPORTS | VICTORY+",
-      "SPORTS | PDC",
-      "FOR Adults"
-  ].map((c) => c.toLowerCase().trim());
-
   if (xtreamUseM3U) {
     // M3U plus mode (Live TV only)
     const url =
@@ -85,15 +36,11 @@ async function fetchData(addonInstance) {
     const text = await resp.text();
     const items = addonInstance.parseM3U(text);
 
-    addonInstance.channels = items.filter(
-      (i) =>
-        i.type === "tv" &&
-        allowedCategories.includes((i.category || "").toLowerCase().trim())
-    );
+    addonInstance.channels = items.filter((i) => i.type === "tv");
     addonInstance.movies = [];
     addonInstance.series = [];
   } else {
-    // JSON API mode (Live TV only - filtered to shortlisted categories)
+    // JSON API mode (All Live TV categories - VOD/Series skipped for fast Vercel loading)
     const base = `${xtreamUrl}/player_api.php?username=${encodeURIComponent(xtreamUsername)}&password=${encodeURIComponent(xtreamPassword)}`;
     const [liveResp, liveCatsResp] = await Promise.all([
       fetch(`${base}&action=get_live_streams`, { timeout: 30000 }),
@@ -120,28 +67,24 @@ async function fetchData(addonInstance) {
       /* ignore */
     }
 
-    addonInstance.channels = (Array.isArray(live) ? live : [])
-      .map((s) => {
-        const cat =
-          liveCatMap[s.category_id] || s.category_name || s.category_id || "Live";
-        return {
-          id: `iptv_live_${s.stream_id}`,
-          name: s.name,
-          type: "tv",
-          url: `${xtreamUrl}/live/${xtreamUsername}/${xtreamPassword}/${s.stream_id}.ts`,
-          logo: s.stream_icon,
-          category: cat,
-          epg_channel_id: s.epg_channel_id,
-          attributes: {
-            "tvg-logo": s.stream_icon,
-            "tvg-id": s.epg_channel_id,
-            "group-title": cat,
-          },
-        };
-      })
-      .filter((ch) =>
-        allowedCategories.includes((ch.category || "").toLowerCase().trim())
-      );
+    addonInstance.channels = (Array.isArray(live) ? live : []).map((s) => {
+      const cat =
+        liveCatMap[s.category_id] || s.category_name || s.category_id || "Live";
+      return {
+        id: `iptv_live_${s.stream_id}`,
+        name: s.name,
+        type: "tv",
+        url: `${xtreamUrl}/live/${xtreamUsername}/${xtreamPassword}/${s.stream_id}.ts`,
+        logo: s.stream_icon,
+        category: cat,
+        epg_channel_id: s.epg_channel_id,
+        attributes: {
+          "tvg-logo": s.stream_icon,
+          "tvg-id": s.epg_channel_id,
+          "group-title": cat,
+        },
+      };
+    });
 
     addonInstance.movies = [];
     addonInstance.series = [];
