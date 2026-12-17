@@ -256,6 +256,7 @@ class M3UEPGAddon {
                 currentItem = null;
             }
         }
+
 const ms = Date.now() - startTs;
 this.log.debug('M3U parsed', { lines: lines.length, items: items.length, ms });
 return items;
@@ -535,3 +536,93 @@ return await this.buildSeriesMeta(seriesItem);
 }
 return this.getDetailedMeta(id);
 }
+getDetailedMeta(id) {
+const item = [...this.channels, ...this.movies].find(i => i.id === id);
+if (!item) return null;
+if (item.type === 'tv') {
+const epgId = item.attributes?.['tvg-id'] || item.attributes?.['tvg-name'];
+const nowProg = this.getCurrentProgram(epgId);
+const nextList = this.getUpcomingPrograms(epgId, 3);
+let desc = CHANNEL: ${item.name};
+if (nowProg) desc += \n\nNOW: ${nowProg.title};
+if (nextList.length) desc += '\n\nUPCOMING:\n' + nextList.map(p => p.title).join('\n');
+return {
+id: item.id,
+type: 'tv',
+name: item.name,
+poster: this.deriveFallbackLogoUrl(item),
+description: desc,
+genres: [item.category || 'Live TV'],
+runtime: 'Live'
+};
+}
+return {
+id: item.id,
+type: 'movie',
+name: item.name,
+poster: item.poster || this.deriveFallbackLogoUrl(item),
+description: item.plot || item.name
+};
+}
+}
+async function createAddon(config) {
+const manifest = {
+id: ADDON_ID,
+version: "2.0.0",
+name: ADDON_NAME,
+description: "IPTV Stremio Addon",
+resources: ["catalog", "stream", "meta"],
+types: ["tv", "movie", "series"],
+catalogs: [
+{ type: 'tv', id: 'iptv_channels', name: 'IPTV Channels', extra: [{ name: 'genre' }, { name: 'search' }, { name: 'skip' }], genres: [] },
+{ type: 'movie', id: 'iptv_movies', name: 'IPTV Movies', extra: [{ name: 'genre' }, { name: 'search' }, { name: 'skip' }], genres: [] },
+{ type: 'series', id: 'iptv_series', name: 'IPTV Series', extra: [{ name: 'genre' }, { name: 'search' }, { name: 'skip' }], genres: [] }
+],
+idPrefixes: ["iptv_"],
+behaviorHints: { configurable: true, configurationRequired: false }
+};
+const cacheKey = createCacheKey(config);
+if (CACHE_ENABLED && buildPromiseCache.has(cacheKey)) return buildPromiseCache.get(cacheKey);
+const buildPromise = (async () => {
+const addonInstance = new M3UEPGAddon(config, manifest);
+await addonInstance.loadFromCache();
+if (!addonInstance.lastUpdate || (Date.now() - addonInstance.lastUpdate > addonInstance.updateInterval)) {
+await addonInstance.updateData(true).catch(e => console.error('[ADDON] Update failed:', e));
+}
+addonInstance.buildGenresInManifest();
+const builder = new addonBuilder(manifest);
+builder.defineCatalogHandler(async (args) => {
+addonInstance.updateData().catch(() => {});
+let items = args.id === 'iptv_channels' ? addonInstance.channels : (args.id === 'iptv_movies' ? addonInstance.movies : addonInstance.series);
+const extra = args.extra || {};
+if (extra.genre && extra.genre !== 'All Channels') {
+items = items.filter(i => (i.category || i.attributes?.['group-title']) === extra.genre);
+}
+if (extra.search) {
+const q = extra.search.toLowerCase();
+items = items.filter(i => i.name.toLowerCase().includes(q));
+}
+const skip = extra.skip ? parseInt(extra.skip, 10) : 0;
+return { metas: items.slice(skip, skip + 100).map(i => addonInstance.generateMetaPreview(i)) };
+});
+builder.defineStreamHandler(async ({ id }) => {
+const stream = addonInstance.getStream(id);
+return { streams: stream ? [stream] : [] };
+});
+builder.defineMetaHandler(async ({ type, id }) => {
+const meta = await addonInstance.getDetailedMetaAsync(id, type);
+return { meta: meta || null };
+});
+const iface = builder.getInterface();
+for (const catalog of manifest.catalogs) {
+if (Array.isArray(catalog.genres) && catalog.genres.length > 0 && Array.isArray(catalog.extra)) {
+const genreExtra = catalog.extra.find(e => e.name === 'genre');
+if (genreExtra) genreExtra.options = [...catalog.genres];
+}
+}
+return iface;
+})();
+if (CACHE_ENABLED) buildPromiseCache.set(cacheKey, buildPromise);
+return buildPromise;
+}
+module.exports = createAddon;
