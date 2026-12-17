@@ -163,9 +163,68 @@ class M3UEPGAddon {
         const movieCatalog = this.manifestRef.catalogs.find(c => c.id === 'iptv_movies');
         const seriesCatalog = this.manifestRef.catalogs.find(c => c.id === 'iptv_series');
 
+        const priorityCategories = [
+            "all channels",
+            "bengali | tv",
+            "bengali | movies 24/7",
+            "sports | cricket",
+            "sports | football",
+            "sports | espn+",
+            "sports | mls",
+            "sports | rugby",
+            "sports | india",
+            "sports | uk sports",
+            "sports | uk mix",
+            "sports | sky uk 4k",
+            "sports | fox australia",
+            "sports | dstv super fhd",
+            "sports | f1 motogp",
+            "sports | golf",
+            "sports | tennis",
+            "sports | bein",
+            "sports | arabic",
+            "sports | sports",
+            "sports | spark",
+            "sports | hub sports",
+            "sports | uefa tv",
+            "sports | max",
+            "sports | peacock",
+            "sports | paramount",
+            "sports | fanatiz",
+            "sports | mx (vix)",
+            "sports | stan sports",
+            "sports | tsn +",
+            "sports | sn+",
+            "sports | cbc",
+            "sports | mlb",
+            "sports | ufc",
+            "sports | milb",
+            "sports | wnba",
+            "sports | tc +",
+            "sports | ttv",
+            "sports | nba",
+            "sports | triller tv",
+            "sports | uk (max)",
+            "sports | flsp",
+            "sports | tdmax+",
+            "sports | k+",
+            "sports | victory+",
+            "sports | pdc",
+            "for adults"
+        ];
+
         function setGenresOnCatalog(catalog, groups) {
             if (!catalog) return;
-            catalog.genres = Array.isArray(groups) && groups.length > 40 ? groups.slice(0, 40) : groups;
+            if (Array.isArray(groups)) {
+                groups.sort((a, b) => {
+                    const aIdx = priorityCategories.indexOf(a.toLowerCase().trim());
+                    const bIdx = priorityCategories.indexOf(b.toLowerCase().trim());
+                    const aScore = aIdx === -1 ? 9999 : aIdx;
+                    const bScore = bIdx === -1 ? 9999 : bIdx;
+                    return aScore !== bScore ? aScore - bScore : a.localeCompare(b);
+                });
+            }
+            catalog.genres = Array.isArray(groups) && groups.length > 46 ? groups.slice(0, 46) : groups;
         }
 
         if (tvCatalog) {
@@ -176,7 +235,7 @@ class M3UEPGAddon {
                         .filter(Boolean)
                         .map(s => s.trim())
                 )
-            ].sort((a, b) => a.localeCompare(b));
+            ];
             if (!groups.includes('All Channels')) groups.unshift('All Channels');
             setGenresOnCatalog(tvCatalog, groups);
         }
@@ -189,7 +248,7 @@ class M3UEPGAddon {
                         .filter(Boolean)
                         .map(s => s.trim())
                 )
-            ].sort((a, b) => a.localeCompare(b));
+            ];
             setGenresOnCatalog(movieCatalog, movieGroups);
         }
 
@@ -201,7 +260,7 @@ class M3UEPGAddon {
                         .filter(Boolean)
                         .map(s => s.trim())
                 )
-            ].sort((a, b) => a.localeCompare(b));
+            ];
             setGenresOnCatalog(seriesCatalog, seriesGroups);
         }
 
